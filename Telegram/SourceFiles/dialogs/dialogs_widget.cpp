@@ -682,9 +682,6 @@ Widget::Widget(
 		updateLockUnlockVisibility();
 	}, lifetime());
 	if (_layout != Layout::Child) {
-		_plume = object_ptr<Ui::AbstractButton>::fromRaw(
-			TgLite::CreateTaktButton(_searchControls, controller));
-		_plume->show();
 		_plumeRefresh = object_ptr<Ui::AbstractButton>::fromRaw(
 			TgLite::CreateRefreshButton(_searchControls, controller));
 		_plumeRefresh->show();

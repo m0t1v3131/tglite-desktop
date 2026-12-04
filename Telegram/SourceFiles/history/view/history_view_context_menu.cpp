@@ -1360,14 +1360,6 @@ void AddPlumeMessageActions(
 		return;
 	}
 	const auto controller = list->controller();
-	const auto peer = item->history()->peer;
-	if (!peer->isSelf()) {
-		const auto msgId = item->id;
-		const auto text = item->originalText().text;
-		menu->addAction(u"Спросить помощника"_q, [=] {
-			TgLite::ShowAssistantForChat(controller, peer, msgId, text);
-		}, &st::menuIconBot);
-	}
 	const auto owner = &item->history()->owner();
 	const auto itemId = item->fullId();
 	menu->addAction(u"В Маяк"_q, [=] {

@@ -10,6 +10,8 @@ VPN: подписка StealthSurf (User-Agent Happ → готовые JSON-на�
 */
 #include "tglite/tglite.h"
 
+#include "tglite/chat_status_rules.h"
+
 #include "base/timer_rpl.h"
 #include "base/timer.h"
 #include "tglite/tglite_ai.h"
@@ -82,9 +84,13 @@ VPN: подписка StealthSurf (User-Agent Happ → готовые JSON-на�
 #include "styles/style_menu_icons.h"
 #include "styles/style_widgets.h"
 
+#include <array>
+#include <limits>
+
 #include <QtCore/QCoreApplication>
 #include <QtCore/QDateTime>
 #include <QtCore/QDir>
+#include <QtNetwork/QNetworkInterface>
 #include <QtCore/QFile>
 #include <QtCore/QFileInfo>
 #include <QtCore/QRegularExpression>
@@ -191,6 +197,8 @@ bool IsSyncedKey(const QString &key) {
 		u"quietChats"_q,
 		u"snoozedChats"_q,
 		u"waitingDismissed"_q,
+		u"chatStatuses"_q,
+		u"workChats"_q,
 	};
 	return keys.contains(key);
 }
@@ -496,8 +504,45 @@ void StopXray() {
 	}
 }
 
+// Включён ли на компьютере другой VPN (Тропа, Happ, WireGuard и т.п.).
+// Тогда Telegram и так идёт через него, а свой xray даёт туннель в туннеле:
+// кружки и фото грузятся в разы дольше.
+bool OtherVpnActive() {
+	static const auto names = QRegularExpression(
+		u"^(utun|tun|tap|wg|ppp|ipsec)\\d*$|wintun|wireguard|sing|tropa|happ|vpn|outline|amnezia|tunnel"_q,
+		QRegularExpression::CaseInsensitiveOption);
+	for (const auto &iface : QNetworkInterface::allInterfaces()) {
+		const auto flags = iface.flags();
+		if (!(flags & QNetworkInterface::IsUp)
+			|| !(flags & QNetworkInterface::IsRunning)
+			|| (flags & QNetworkInterface::IsLoopBack)) {
+			continue;
+		}
+		const auto virtualType = (iface.type() == QNetworkInterface::Virtual);
+		if (!virtualType
+			&& !names.match(iface.name()).hasMatch()
+			&& !names.match(iface.humanReadableName()).hasMatch()) {
+			continue;
+		}
+		for (const auto &entry : iface.addressEntries()) {
+			const auto ip = entry.ip();
+			if (ip.protocol() == QAbstractSocket::IPv4Protocol
+				&& !ip.isLoopback()
+				&& !ip.isLinkLocal()) {
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
 bool StartXray() {
 	StopXray();
+	if (OtherVpnActive()) {
+		ApplyProxy(false);
+		LastError = u"на компьютере уже включён другой VPN — Плюм идёт через него"_q;
+		return true;
+	}
 	const auto list = Parse(ReadSubscription());
 	if (list.empty()) {
 		LastError = u"в подписке нет серверов"_q;
@@ -1128,6 +1173,190 @@ PeerId QuietPeerId(qint64 dialogId) {
 	return peerFromChat(ChatId(BareId(-dialogId)));
 }
 
+using details::BoardSection;
+
+constexpr auto kChatStatusLimit = size_t(500);
+
+struct BoardSectionInfo {
+	QString code;
+	QString label;
+};
+
+const auto kBoardSections = std::array{
+	BoardSectionInfo{ QString(), u"Новые"_q },
+	BoardSectionInfo{ QString(), u"Ответили"_q },
+	BoardSectionInfo{ u"write"_q, u"Надо написать"_q },
+	BoardSectionInfo{ u"work"_q, u"В процессе"_q },
+	BoardSectionInfo{ u"reply"_q, u"Жду ответа"_q },
+	BoardSectionInfo{ u"deal"_q, u"Договорились"_q },
+	BoardSectionInfo{ u"pause"_q, u"На паузе"_q },
+};
+
+static_assert(kBoardSections.size() == size_t(BoardSection::None));
+
+const BoardSectionInfo &BoardSectionData(BoardSection section) {
+	return kBoardSections[size_t(section)];
+}
+
+BoardSection StatusFromCode(const QString &code) {
+	if (!code.isEmpty()) {
+		for (auto i = size_t(BoardSection::Write); i != kBoardSections.size(); ++i) {
+			if (kBoardSections[i].code == code) {
+				return BoardSection(i);
+			}
+		}
+	}
+	return BoardSection::None;
+}
+
+struct ChatStatusItem {
+	BoardSection status = BoardSection::None;
+	TimeId since = 0;
+
+	bool operator==(const ChatStatusItem &) const = default;
+};
+
+using ChatStatusMap = base::flat_map<uint64, ChatStatusItem>;
+
+ChatStatusMap ChatStatusesFromJson(const QJsonObject &json, bool limit = true) {
+	auto result = ChatStatusMap();
+	for (auto i = json.constBegin(); i != json.constEnd(); ++i) {
+		const auto id = i.key().toLongLong();
+		const auto value = i.value().toString();
+		const auto split = value.indexOf(':');
+		const auto status = StatusFromCode((split < 0) ? value : value.left(split));
+		auto validSince = true;
+		const auto since = (split < 0)
+			? qint64(0)
+			: value.mid(split + 1).toLongLong(&validSince);
+		if (id && status != BoardSection::None && validSince
+			&& since >= 0 && since <= std::numeric_limits<TimeId>::max()) {
+			result.emplace(QuietPeerId(id).value, ChatStatusItem{
+				.status = status,
+				.since = TimeId(since),
+			});
+			if (limit && result.size() == kChatStatusLimit) {
+				break;
+			}
+		}
+	}
+	return result;
+}
+
+QJsonObject ChatStatusesToJson(const ChatStatusMap &chats) {
+	auto result = QJsonObject();
+	for (const auto &[id, item] : chats) {
+		result.insert(QuietDialogId(PeerId(id)),
+			BoardSectionData(item.status).code + ':' + QString::number(item.since));
+	}
+	return result;
+}
+
+QJsonArray WorkChatsToJson(const ChatStatusMap &chats) {
+	auto result = QJsonArray();
+	for (const auto &[id, item] : chats) {
+		if (item.status == BoardSection::Work) {
+			result.push_back(QuietDialogId(PeerId(id)));
+		}
+	}
+	return result;
+}
+
+QJsonValue ChatStatusSnapshot(const QJsonObject &settings) {
+	const auto statuses = settings.value(u"chatStatuses"_q);
+	const auto work = settings.value(u"workChats"_q);
+	if (statuses.isObject() || !work.isArray()) {
+		return statuses;
+	}
+	auto result = QJsonObject();
+	for (const auto &id : work.toArray()) {
+		if (const auto dialogId = id.toString().toLongLong()) {
+			result.insert(QString::number(dialogId), u"work:0"_q);
+		}
+	}
+	return result;
+}
+
+QString ChatStatusStateKey(const QString &key, not_null<Main::Session*> session) {
+	return key + '_' + QString::number(session->userId().bare);
+}
+
+ChatStatusMap MergeChatStatusEdits(QJsonObject snapshot, const QJsonObject &edits) {
+	// Сначала снимаем и обновляем статусы, затем добавляем новые. Снимок
+	// сервера может уже содержать 500 записей.
+	for (auto i = edits.constBegin(); i != edits.constEnd(); ++i) {
+		snapshot.remove(i.key());
+	}
+	auto result = ChatStatusesFromJson(snapshot);
+	for (const auto &[id, item] : ChatStatusesFromJson(edits, false)) {
+		result.emplace(id, item);
+	}
+	while (result.size() > kChatStatusLimit) {
+		const auto oldest = ranges::min_element(result, ranges::less(), [](const auto &entry) {
+			return entry.second.since;
+		});
+		result.erase(oldest);
+	}
+	return result;
+}
+
+ChatStatusMap &ChatStatuses(not_null<Main::Session*> session) {
+	static auto accounts = base::flat_map<uint64, ChatStatusMap>();
+	const auto id = uint64(session->userId().bare);
+	if (!accounts.contains(id)) {
+		const auto state = ReadState();
+		accounts.emplace(id, MergeChatStatusEdits(
+			state.value(ChatStatusStateKey(u"chatStatuses"_q, session)).toObject(),
+			state.value(ChatStatusStateKey(u"chatStatusEdits"_q, session)).toObject()));
+	}
+	return accounts.find(id)->second;
+}
+
+Main::Session *ActiveSettingsSession() {
+	const auto window = Core::App().activePrimaryWindow();
+	const auto controller = window ? window->sessionController() : nullptr;
+	return controller ? &controller->session() : nullptr;
+}
+
+rpl::event_stream<> &ChatStatusesStream() {
+	static auto result = rpl::event_stream<>();
+	return result;
+}
+
+ChatStatusItem FindChatStatus(not_null<History*> history) {
+	const auto &chats = ChatStatuses(&history->session());
+	const auto i = chats.find(history->peer->id.value);
+	return (i != chats.end()) ? i->second : ChatStatusItem();
+}
+
+void ReplaceChatStatuses(
+		not_null<Main::Session*> session,
+		ChatStatusMap chats) {
+	auto &current = ChatStatuses(session);
+	if (ranges::equal(chats, current)) {
+		return;
+	}
+	const auto was = std::exchange(current, std::move(chats));
+	SetState(ChatStatusStateKey(u"chatStatuses"_q, session), ChatStatusesToJson(current));
+	const auto refresh = [=](uint64 id) {
+		if (const auto history = session->data().historyLoaded(PeerId(id))) {
+			history->updateChatListEntry();
+		}
+	};
+	for (const auto &[id, item] : was) {
+		const auto i = current.find(id);
+		if (i == current.end() || i->second != item) {
+			refresh(id);
+		}
+	}
+	for (const auto &[id, item] : current) {
+		if (!was.contains(id)) {
+			refresh(id);
+		}
+	}
+	ChatStatusesStream().fire({});
+}
+
 base::flat_set<uint64> QuietFromJson(const QJsonArray &list) {
 	auto result = base::flat_set<uint64>();
 	for (const auto &id : list) {
@@ -1557,17 +1786,12 @@ void SetQuietGroups(bool enabled) {
 	SetState(u"quietGroups"_q, enabled);
 }
 
-// «Сводка»: шумные чаты не видны в списке, их новое пересказывает бот Плюм (сервер, 9:00 и 19:00).
-constexpr auto kPlumeBotId = uint64(8629329150); // @plume_organizer_bot — присылает сводки
+constexpr auto kPlumeBotId = uint64(8629329150); // @plume_organizer_bot
 constexpr auto kWaitingSeconds = 30 * 24 * 3600; // последнее слово за собеседником — ждёт вас 30 дней
 
-bool &NoisyDigestFlag() {
-	static auto result = ReadState().value(u"noisyDigest"_q).toBool(true);
-	return result;
-}
-
+// «Сводка» убрана (21.11.2026, владелец: «убери эту сводку вообще»): шумные чаты больше не прячутся.
 bool NoisyDigest() {
-	return NoisyDigestFlag();
+	return false;
 }
 
 // Чаты, где вы сами писали за 14 дней, не шумные (14.11.2026, владелец: «не прятать чаты, где я пишу»).
@@ -1725,7 +1949,7 @@ void CheckMineLater(not_null<const History*> history) {
 // Шумный чат: чужой канал или группа без звука, где вы не создатель и не админ. Закреплённые
 // и те, где вы сами писали за 14 дней, — не шумные.
 bool NoisyHidden(not_null<const History*> history) {
-	if (IsQuiet(history->peer) || !NoisyDigestFlag() || history->isPinnedDialog(FilterId())) {
+	if (IsQuiet(history->peer) || !NoisyDigest() || history->isPinnedDialog(FilterId())) {
 		return false;
 	} else if (WroteRecently(history->peer)) {
 		return false;
@@ -1748,27 +1972,6 @@ bool NoisyHidden(not_null<const History*> history) {
 		return noisy;
 	}
 	return false;
-}
-
-void SetNoisyDigest(not_null<Main::Session*> session, bool enabled) {
-	if (NoisyDigestFlag() == enabled) {
-		return;
-	}
-	NoisyDigestFlag() = enabled;
-	SetState(u"noisyDigest"_q, enabled);
-	const auto refresh = [=](auto peer) {
-		if (const auto history = session->data().historyLoaded(peer->id)) {
-			history->updateChatListExistence();
-		}
-	};
-	session->data().enumerateGroups(refresh);
-	session->data().enumerateBroadcasts(refresh);
-}
-
-void OpenDigestChat(not_null<Window::SessionController*> controller) {
-	controller->showPeerByLink(Window::PeerByLinkInfo{
-		.usernameOrId = u"plume_organizer_bot"_q,
-	});
 }
 
 // Бот Такт спрятан: всё с ним — через Помощника, а сам бот отвечает людям на сервере.
@@ -2022,14 +2225,21 @@ void ShowFocusBox(not_null<Window::SessionController*> controller) {
 	}));
 }
 
-QJsonObject SyncedSettings() {
+QJsonObject PendingChatStatusEdits() {
+	const auto session = ActiveSettingsSession();
+	return session
+		? ReadState().value(ChatStatusStateKey(u"chatStatusEdits"_q, session)).toObject()
+		: QJsonObject();
+}
+
+QJsonObject SyncedSettings(const QJsonObject &remote, const QJsonObject &statusEdits) {
 	auto chats = QJsonArray();
 	for (const auto id : Focus().chats) {
 		if (peerIsUser(PeerId(id))) {
 			chats.push_back(QString::number(id));
 		}
 	}
-	return QJsonObject{
+	auto result = QJsonObject{
 		{ u"hideStories"_q, HideStories() },
 		{ u"hideRecentSearch"_q, HideRecentSearch() },
 		{ u"hideArchiveChannels"_q, HideArchiveJunkFlag() },
@@ -2041,11 +2251,50 @@ QJsonObject SyncedSettings() {
 		{ u"focusChats"_q, chats },
 		{ u"hideTaktBot"_q, HideTaktBotFlag() },
 		{ u"hideMayakBot"_q, HideMayakBotFlag() },
-		{ u"noisyDigest"_q, NoisyDigestFlag() },
 		{ u"quietChats"_q, QuietToJson(Quiet()) },
 		{ u"snoozedChats"_q, SnoozeToJson(Snoozed()) },
 		{ u"waitingDismissed"_q, DismissedToJson(Dismissed()) },
 	};
+	if (!statusEdits.isEmpty()) {
+		const auto statuses = MergeChatStatusEdits(
+			ChatStatusSnapshot(remote).toObject(), statusEdits);
+		result.insert(u"chatStatuses"_q, ChatStatusesToJson(statuses));
+		result.insert(u"workChats"_q, WorkChatsToJson(statuses));
+	}
+	return result;
+}
+
+bool ApplySyncedChatStatuses(
+		const QJsonObject &settings,
+		qint64 updated,
+		const QJsonObject &confirmedEdits) {
+	const auto session = ActiveSettingsSession();
+	if (!session) {
+		return false;
+	}
+	static auto latestByAccount = base::flat_map<uint64, qint64>();
+	auto &latest = latestByAccount[uint64(session->userId().bare)];
+	if (updated < latest) {
+		return false;
+	}
+	latest = updated;
+	const auto snapshot = ChatStatusSnapshot(settings);
+	if (snapshot.isObject()) {
+		const auto key = ChatStatusStateKey(u"chatStatusEdits"_q, session);
+		auto state = ReadState();
+		auto edits = state.value(key).toObject();
+		if (!confirmedEdits.isEmpty()) {
+			for (auto i = confirmedEdits.constBegin(); i != confirmedEdits.constEnd(); ++i) {
+				if (edits.value(i.key()) == i.value()) {
+					edits.remove(i.key());
+				}
+			}
+			state.insert(key, edits);
+			WriteState(state);
+		}
+		ReplaceChatStatuses(session, MergeChatStatusEdits(snapshot.toObject(), edits));
+	}
+	return true;
 }
 
 qint64 SettingsUpdated() {
@@ -2091,9 +2340,6 @@ bool ApplySyncedSettings(const QJsonObject &settings, qint64 updated) {
 	});
 	flag(u"quietGroups"_q, QuietGroupsFlag(), [](bool v) {
 		SetQuietGroups(v);
-	});
-	flag(u"noisyDigest"_q, NoisyDigestFlag(), [&](bool v) {
-		SetNoisyDigest(session, v);
 	});
 	flag(u"muteAll"_q, MuteAll(), [&](bool v) {
 		SetMuteAll(controller, v);
@@ -2335,6 +2581,23 @@ void ShowHiddenAccountsBox(not_null<Window::SessionController*> controller) {
 }
 
 void Start() {
+	static auto vpnWatch = new QTimer(QCoreApplication::instance());
+	if (!vpnWatch->isActive()) {
+		// Другой VPN включили или выключили — переключаемся без перезапуска.
+		QObject::connect(vpnWatch, &QTimer::timeout, [] {
+			if (!VpnEnabled()) {
+				return;
+			}
+			const auto other = OtherVpnActive();
+			if (other && Xray) {
+				StopXray();
+				ApplyProxy(false);
+			} else if (!other && !Xray) {
+				StartXray();
+			}
+		});
+		vpnWatch->start(20 * 1000);
+	}
 	if (VpnEnabled()) {
 		if (!StartXray()) {
 			// В кэше нет подписки или она испорчена — скачиваем заново.
@@ -2603,11 +2866,173 @@ rpl::producer<int> QuietUnreadValue(not_null<Main::Session*> session) {
 	}) | rpl::distinct_until_changed();
 }
 
+QString ChatStatus(not_null<History*> history) {
+	const auto status = FindChatStatus(history).status;
+	return (status == BoardSection::None) ? QString() : BoardSectionData(status).code;
+}
+
+QString ChatStatusLabel(not_null<History*> history) {
+	const auto item = FindChatStatus(history);
+	if (item.status == BoardSection::None) {
+		return {};
+	}
+	const auto last = history->chatListMessage();
+	const auto section = details::ResolveBoardSection(
+		item.status, false, last && !last->out(),
+		last ? last->date() : 0, item.since, 0);
+	return BoardSectionData(section).label;
+}
+
+TimeId ChatStatusSince(not_null<History*> history) {
+	return FindChatStatus(history).since;
+}
+
+QString ChatStatusMenuTitle(not_null<History*> history) {
+	const auto status = FindChatStatus(history).status;
+	return (status == BoardSection::None)
+		? u"Статус…"_q
+		: u"Статус: %1…"_q.arg(BoardSectionData(status).label);
+}
+
+void SetChatStatus(
+		not_null<Main::Session*> session,
+		not_null<PeerData*> peer,
+		const QString &code) {
+	const auto status = StatusFromCode(code);
+	if (!code.isEmpty() && status == BoardSection::None) {
+		return;
+	}
+	const auto &current = ChatStatuses(session);
+	const auto id = peer->id.value;
+	const auto i = current.find(id);
+	if ((i == current.end() ? BoardSection::None : i->second.status) == status) {
+		return;
+	}
+	const auto key = ChatStatusStateKey(u"chatStatusEdits"_q, session);
+	auto pending = ReadState().value(key).toObject();
+	const auto dialogId = QuietDialogId(peer->id);
+	const auto value = code.isEmpty()
+		? QJsonValue(QJsonValue::Null)
+		: QJsonValue(code + ':' + QString::number(base::unixtime::now()));
+	pending.insert(dialogId, value);
+	SetState(key, pending);
+	ReplaceChatStatuses(session, MergeChatStatusEdits(
+		ChatStatusesToJson(current), QJsonObject{ { dialogId, value } }));
+	PushSettings();
+}
+
+rpl::producer<> ChatStatusesChanged() {
+	return ChatStatusesStream().events();
+}
+
+void FillChatStatusMenu(
+		not_null<Ui::PopupMenu*> menu,
+		not_null<Window::SessionController*> controller,
+		not_null<History*> history) {
+	const auto current = FindChatStatus(history).status;
+	const auto peer = history->peer;
+	const auto weak = base::make_weak(controller.get());
+	const auto setStatus = [=](const QString &code, const QString &toast) {
+		// Доска может убрать строку и её меню после смены статуса.
+		QTimer::singleShot(0, [=] {
+			if (const auto strong = weak.get()) {
+				SetChatStatus(&strong->session(), peer, code);
+				strong->showToast(toast);
+			}
+		});
+	};
+	for (const auto section : {
+		BoardSection::Reply,
+		BoardSection::Work,
+		BoardSection::Write,
+		BoardSection::Deal,
+		BoardSection::Pause,
+	}) {
+		const auto entry = BoardSectionData(section);
+		menu->addAction((section == current ? u"✓ "_q : QString()) + entry.label, [=] {
+			setStatus(entry.code, u"Статус: %1"_q.arg(entry.label));
+		}, nullptr);
+	}
+	menu->addAction(u"Снять статус"_q, [=] {
+		setStatus(QString(), u"Статус снят"_q);
+	}, nullptr);
+}
+
+namespace {
+
+using BoardRows = std::array<
+	std::vector<not_null<History*>>,
+	size_t(BoardSection::None)>;
+
+BoardRows BuildBoardRows(not_null<Main::Session*> session) {
+	auto result = BoardRows();
+	const auto now = base::unixtime::now();
+	const auto add = [&](not_null<History*> history, const ChatStatusItem &item, bool personal) {
+		const auto last = history->chatListMessage();
+		const auto section = details::ResolveBoardSection(
+			item.status, personal, last && !last->out(),
+			last ? last->date() : 0, item.since, now);
+		if (section != BoardSection::None) {
+			result[size_t(section)].push_back(history);
+		}
+	};
+	const auto &statuses = ChatStatuses(session);
+	for (const auto &[id, item] : statuses) {
+		if (const auto peer = session->data().peerLoaded(PeerId(id))) {
+			if (!peer->isSelf()) {
+				add(session->data().history(peer), item, false);
+			}
+		}
+	}
+	session->data().enumerateUsers([&](not_null<UserData*> user) {
+		if (user->isSelf() || user->isBot() || user->isServiceUser()
+			|| user->isRepliesChat() || user->isVerifyCodes()
+			|| statuses.contains(user->id.value)) {
+			return;
+		}
+		if (const auto history = session->data().historyLoaded(user)) {
+			add(history, ChatStatusItem(), true);
+		}
+	});
+	return result;
+}
+
+rpl::producer<> BoardUpdates(not_null<Main::Session*> session) {
+	return rpl::merge(
+		ChatStatusesChanged(),
+		session->data().newItemAdded() | rpl::to_empty,
+		session->changes().historyUpdates(
+			Data::HistoryUpdate::Flag::UnreadView) | rpl::to_empty,
+		session->changes().historyUpdates(
+			Data::HistoryUpdate::Flag::MessageSent) | rpl::to_empty,
+		base::timer_each(60 * crl::time(1000)));
+}
+
+} // namespace
+
+int BoardAttentionCount(not_null<Main::Session*> session) {
+	const auto rows = BuildBoardRows(session);
+	auto result = 0;
+	for (auto i = size_t(0); i != rows.size(); ++i) {
+		if (details::NeedsBoardAttention(BoardSection(i))) {
+			result += int(rows[i].size());
+		}
+	}
+	return result;
+}
+
+rpl::producer<int> BoardAttentionValue(not_null<Main::Session*> session) {
+	return rpl::single(rpl::empty) | rpl::then(BoardUpdates(session))
+		| rpl::map([=] { return BoardAttentionCount(session); })
+		| rpl::distinct_until_changed();
+}
+
 namespace {
 
 enum class PlumeListKind {
 	Quiet,
 	Waiting,
+	Board,
 	Inbox,
 };
 
@@ -2829,7 +3254,14 @@ public:
 				Data::HistoryUpdate::Flag::UnreadView) | rpl::to_empty,
 			base::timer_each(kWaitingRefreshSeconds * crl::time(1000))
 		)) | rpl::on_next([=] {
-			rebuild();
+			if (_kind != PlumeListKind::Board) {
+				rebuild();
+			}
+		}, lifetime());
+		BoardUpdates(session) | rpl::on_next([=] {
+			if (_kind == PlumeListKind::Board) {
+				rebuild();
+			}
 		}, lifetime());
 
 		// «По одному»: ответили в текущем чате — прочитано и следующий
@@ -2874,6 +3306,13 @@ public:
 		auto result = base::make_unique_q<Ui::PopupMenu>(
 			parent,
 			st::popupMenuWithIcons);
+		if (_kind == PlumeListKind::Board) {
+			FillChatStatusMenu(
+				result.get(),
+				_window,
+				static_cast<QuietRow*>(row.get())->history());
+			return result;
+		}
 		if (_kind == PlumeListKind::Waiting) {
 			const auto history = static_cast<QuietRow*>(row.get())->history();
 			result->addAction(u"Не требует ответа"_q, [=] {
@@ -2935,11 +3374,30 @@ private:
 	void rebuild() {
 		const auto isWaiting = (_kind == PlumeListKind::Waiting);
 		const auto isInbox = (_kind == PlumeListKind::Inbox);
-		const auto list = isInbox
-			? inboxRest()
-			: isWaiting
-			? WaitingChats(&_window->session())
-			: QuietChats(&_window->session());
+		const auto isBoard = (_kind == PlumeListKind::Board);
+		auto list = std::vector<not_null<History*>>();
+		auto sections = std::vector<QString>();
+		if (isBoard) {
+			auto groups = BuildBoardRows(&_window->session());
+			for (auto i = size_t(0); i != groups.size(); ++i) {
+				auto &rows = groups[i];
+				ranges::sort(rows, ranges::greater(), [](not_null<History*> history) {
+					const auto last = history->chatListMessage();
+					return last ? last->date() : TimeId(0);
+				});
+				const auto title = u"%1 · %2"_q
+					.arg(BoardSectionData(BoardSection(i)).label)
+					.arg(int(rows.size()));
+				list.insert(list.end(), rows.begin(), rows.end());
+				sections.insert(sections.end(), rows.size(), title);
+			}
+		} else {
+			list = isInbox
+				? inboxRest()
+				: isWaiting
+				? WaitingChats(&_window->session())
+				: QuietChats(&_window->session());
+		}
 		const auto guard = gsl::finally([&] {
 			if (isInbox) {
 				_inboxChanges.fire({});
@@ -2948,7 +3406,9 @@ private:
 		const auto count = delegate()->peerListFullRowsCount();
 		auto same = (_builtKind == _kind) && (count == int(list.size()));
 		for (auto i = 0; same && i != count; ++i) {
-			same = (delegate()->peerListRowAt(i)->peer() == list[i]->peer);
+			const auto row = delegate()->peerListRowAt(i);
+			same = (row->peer() == list[i]->peer)
+				&& (!isBoard || row->section() == sections[i]);
 		}
 		if (same) {
 			for (auto i = 0; i != count; ++i) {
@@ -2963,10 +3423,18 @@ private:
 				delegate()->peerListRowAt(
 					delegate()->peerListFullRowsCount() - 1));
 		}
-		for (const auto &history : list) {
-			delegate()->peerListAppendRow(std::make_unique<QuietRow>(history, isWaiting));
+		for (auto i = size_t(0); i != list.size(); ++i) {
+			auto row = std::make_unique<QuietRow>(list[i], isWaiting);
+			if (isBoard) {
+				row->setSection(sections[i]);
+			}
+			delegate()->peerListAppendRow(std::move(row));
 		}
+		const auto switched = (_builtKind != _kind);
 		_builtKind = _kind;
+		if (switched) {
+			delegate()->peerListSetShowSectionHeaders(isBoard);
+		}
 		delegate()->peerListRefreshRows();
 	}
 
@@ -3024,6 +3492,14 @@ void ShowWaitingList(not_null<Window::SessionController*> controller, bool toggl
 	QuietListRequests().fire({
 		.controller = controller,
 		.kind = PlumeListKind::Waiting,
+		.toggle = toggle,
+	});
+}
+
+void ShowBoardList(not_null<Window::SessionController*> controller, bool toggle) {
+	QuietListRequests().fire({
+		.controller = controller,
+		.kind = PlumeListKind::Board,
 		.toggle = toggle,
 	});
 }
@@ -3205,6 +3681,7 @@ Ui::RpWidget *CreateQuietList(
 	const auto refreshHeader = [=] {
 		const auto kind = listController->kind();
 		const auto isWaiting = (kind == PlumeListKind::Waiting);
+		const auto isBoard = (kind == PlumeListKind::Board);
 		const auto isInbox = (kind == PlumeListKind::Inbox);
 		const auto count = delegate->peerListFullRowsCount();
 		const auto total = listController->inboxTotal();
@@ -3218,8 +3695,12 @@ Ui::RpWidget *CreateQuietList(
 				: u"По одному"_q)
 			: isWaiting
 			? u"Ждут меня · "_q + QString::number(count)
+			: isBoard
+			? u"Доска"_q
 			: u"Свои"_q);
-		empty->entity()->setText(isWaiting || isInbox
+		empty->entity()->setText(isBoard
+			? u"Пока пусто. Новые личные чаты появятся здесь — разложите их по статусам"_q
+			: isWaiting || isInbox
 			? u"Сейчас никто не ждёт ответа — можно выдохнуть."_q
 			: u"Пока пусто. Добавить — правый клик по чату → «В свои»."_q);
 		empty->toggle(isInbox ? !total : !count, anim::type::instant);
@@ -4140,11 +4621,10 @@ void ShowPlumeBox(not_null<Window::SessionController*> controller) {
 		section(u"Под рукой"_q);
 		add(u"Свои"_q, [=] { ShowQuietList(controller); });
 		add(u"Ждут меня"_q, [=] { ShowWaitingList(controller); });
+		add(u"Доска"_q, [=] { ShowBoardList(controller); });
 		add(u"По одному"_q, [=] { ShowInboxList(controller); });
 		add(u"Отложено"_q, [=] { ShowSnoozedBox(controller); });
-		add(u"Сводка сейчас"_q, [=] { RequestDigest(controller); });
 		section(u"Помощь и порядок"_q);
-		add(u"Помощник"_q, [=] { ShowAssistant(controller); });
 		add(u"Разбор чатов"_q, [=] { ShowTriageBox(controller); });
 		add(u"Сводка и чистка"_q, [=] { ShowSummaryBox(controller); });
 		section(u"Спокойный режим"_q);
@@ -4275,7 +4755,7 @@ void ShowSettingsBox(not_null<Window::SessionController*> controller) {
 		tabs->setSections({
 			u"Чаты"_q,
 			u"Тишина"_q,
-			u"Помощники"_q,
+			u"Маяк"_q,
 			u"Связь"_q,
 		});
 
@@ -4337,19 +4817,6 @@ void ShowSettingsBox(not_null<Window::SessionController*> controller) {
 		Ui::AddSkip(chats);
 		hint(chats, u"«Ждут меня» — кто ждёт вашего ответа. Разбор — люди по одному: в архив, в контакты или оставить."_q);
 		Ui::AddSkip(chats);
-		title(chats, u"Сводка"_q);
-		const auto noisy = toggle(chats, u"Шумные чаты — в сводку"_q, st::menuIconChannel, rpl::single(NoisyDigest()));
-		noisy->toggledChanges() | rpl::on_next([=](bool on) {
-			SetNoisyDigest(session, on);
-		}, noisy->lifetime());
-		link(chats, u"Сводка сейчас"_q, st::menuIconShowAll)->setClickedCallback(
-			closeAnd([=] { RequestDigest(controller); }));
-		link(chats, u"Все сводки — бот Плюм"_q, st::menuIconShowInChat)->setClickedCallback(
-			closeAnd([=] { OpenDigestChat(controller); }));
-		Ui::AddSkip(chats);
-		hint(chats, u"Чужие каналы и группы без звука не видны в списке. В 9:00 и 19:00 бот Плюм "
-			u"пересказывает их новое, сами чаты остаются непрочитанными."_q);
-		Ui::AddSkip(chats);
 		title(chats, u"Список и архив"_q);
 		const auto stories = toggle(chats, u"Скрыть истории"_q, st::menuIconStoriesArchiveSection, rpl::single(HideStories()));
 		stories->toggledChanges() | rpl::on_next([](bool on) {
@@ -4409,23 +4876,6 @@ void ShowSettingsBox(not_null<Window::SessionController*> controller) {
 		// ---------- Помощники ----------
 		const auto helpers = page();
 		Ui::AddSkip(helpers);
-		link(helpers, u"Открыть помощника (Ctrl+T)"_q, st::menuIconDiscussion)->setClickedCallback(
-			closeAnd([=] { ShowAssistant(controller); }));
-		const auto taktOpen = toggle(
-			helpers,
-			u"Открывать при запуске Плюма"_q,
-			st::menuIconSchedule,
-			rpl::single(ReadState().value(u"taktOpen"_q).toBool(true)));
-		taktOpen->toggledChanges() | rpl::on_next([](bool on) {
-			SetState(u"taktOpen"_q, on);
-		}, taktOpen->lifetime());
-		const auto hideBot = toggle(helpers, u"Спрятать бота Такт"_q, st::menuIconBot, rpl::single(HideTaktBot()));
-		hideBot->toggledChanges() | rpl::on_next([=](bool on) {
-			SetHideTaktBot(session, on);
-		}, hideBot->lifetime());
-		Ui::AddSkip(helpers);
-		hint(helpers, u"Спрятанный @takt52_bot не виден в списке и молчит — всё с ним делает Помощник, людям бот отвечает как раньше."_q);
-		Ui::AddSkip(helpers);
 		title(helpers, u"Маяк"_q);
 		link(helpers, u"Открыть Маяк"_q, st::menuIconLink)->setClickedCallback(
 			closeAnd([=] { OpenMayak(controller); }));
@@ -4434,7 +4884,7 @@ void ShowSettingsBox(not_null<Window::SessionController*> controller) {
 			SetHideMayakBot(session, on);
 		}, hideMayak->lifetime());
 		Ui::AddSkip(helpers);
-		hint(helpers, u"«В Маяк» в меню сообщения — новый чат в Маяке с ним. Помощнику можно сказать «поставь задачу в Маяк…». "
+		hint(helpers, u"«В Маяк» в меню сообщения — новый чат в Маяке с ним. "
 			u"Спрятанный бот не виден в чатах, уведомления от него приходят."_q);
 
 		// ---------- Связь ----------

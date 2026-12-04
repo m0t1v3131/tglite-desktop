@@ -497,9 +497,6 @@ HistoryWidget::HistoryWidget(
 	) | rpl::on_next([=] {
 		fieldChanged();
 	}, _field->lifetime());
-	TgLite::InstallReplySuggestions(_field, controller, [=]() -> History* {
-		return _editMsgId ? nullptr : _history;
-	});
 	Data::AmPremiumValue(&session()) | rpl::on_next([=] {
 		checkCharsLimitation();
 		updateAiButtonVisibility();

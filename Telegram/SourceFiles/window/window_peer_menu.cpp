@@ -313,6 +313,7 @@ private:
 	void addNewWindow(bool addSeparator = true);
 	void addUngroup();
 	void addToggleFolder();
+	void addJoinToFolder();
 	void addToggleUnreadMark();
 	void addToggleArchive();
 	void addToggleQuiet(); // Плюм
@@ -703,6 +704,65 @@ void Filler::addToggleFolder() {
 		.icon = &st::menuIconAddToFolder,
 		.fillSubmenu = [&](not_null<Ui::PopupMenu*> menu) {
 			FillChooseFilterMenu(controller, menu, history);
+		},
+		.submenuSt = &st::foldersMenu,
+	});
+}
+
+// Плюм: канал или группа из поиска, где меня ещё нет, — подписаться и сразу в папку
+void Filler::addJoinToFolder() {
+	const auto history = _request.key.history();
+	const auto channel = history ? history->peer->asChannel() : nullptr;
+	if (_topic
+		|| !channel
+		|| channel->amIn()
+		|| channel->isCommunity()
+		|| channel->isMonoforum()
+		|| !history->owner().chatsFilters().has()) {
+		return;
+	}
+	const auto controller = _controller;
+	_addAction(PeerMenuCallback::Args{
+		.text = (channel->isMegagroup()
+			? u"Вступить и добавить в папку"_q
+			: u"Подписаться и добавить в папку"_q),
+		.handler = nullptr,
+		.icon = &st::menuIconAddToFolder,
+		.fillSubmenu = [=](not_null<Ui::PopupMenu*> menu) {
+			for (const auto &filter : history->owner().chatsFilters().list()) {
+				const auto id = filter.id();
+				if (!id) {
+					continue;
+				}
+				menu->addAction(
+					Ui::Text::FixAmpersandInAction(filter.title().text.text),
+					crl::guard(controller, [=] {
+						const auto limit = ChooseFilterValidator(
+							history).limitReached(id, true);
+						if (limit.reached) {
+							controller->showToast(u"В этой папке уже максимум чатов"_q);
+							return;
+						}
+						const auto session = &channel->session();
+						session->changes().peerUpdates(
+							channel,
+							Data::PeerUpdate::Flag::ChannelAmIn
+						) | rpl::filter([=] {
+							return channel->amIn();
+						}) | rpl::take(
+							1
+						) | rpl::on_next([=] {
+							const auto validator = ChooseFilterValidator(history);
+							if (validator.canAdd(id)) {
+								validator.add(id);
+							} else {
+								// Папка сама берёт такие чаты (например, все каналы)
+								controller->showToast(u"Готово: чат уже в этой папке"_q);
+							}
+						}, controller->lifetime());
+						session->api().joinChannel(channel);
+					}));
+			}
 		},
 		.submenuSt = &st::foldersMenu,
 	});
@@ -1944,6 +2004,16 @@ void Filler::addSnooze(bool inChat) {
 	_addAction(TgLite::IsSnoozed(history) ? u"Отложено: срок, отмена"_q : u"Отложить ответ"_q, [=] {
 		TgLite::ShowSnoozeBox(controller, history);
 	}, &st::menuIconSchedule);
+	if (_request.key.history()) {
+		_addAction(PeerMenuCallback::Args{
+			.text = TgLite::ChatStatusMenuTitle(history),
+			.handler = nullptr,
+			.icon = &st::menuIconCreateTodoList,
+			.fillSubmenu = [=](not_null<Ui::PopupMenu*> menu) {
+				TgLite::FillChatStatusMenu(menu, controller, history);
+			},
+		});
+	}
 }
 
 void Filler::fillContextMenuActions() {
@@ -1951,17 +2021,15 @@ void Filler::fillContextMenuActions() {
 	const auto channel = history ? history->peer->asChannel() : nullptr;
 	if (channel && !channel->amIn() && !history->inChatList()) {
 		addNewWindow(false);
+		// Плюм: раньше здесь было только «Открыть в новом окне»
+		if (!channel->isCommunity() && !channel->isMonoforum()) {
+			addInfo();
+			addJoinChat();
+			addJoinToFolder();
+		}
 		return;
 	}
 	addNewWindow();
-	// Плюм: правый клик по чату → помощник сразу про этот чат (добавить в группу, рассылка, папка…)
-	if (_peer && !_peer->isSelf() && !_request.key.topic()) {
-		const auto peer = _peer;
-		const auto controller = _controller;
-		_addAction(u"Спросить помощника"_q, [=] {
-			TgLite::ShowAssistantForChat(controller, peer, MsgId(), QString());
-		}, &st::menuIconBot);
-	}
 	addToggleQuiet();
 	addSnooze(false);
 	// Плюм: «Взаимодействие по броням» — Плюм на сервере сам переписывается с человеком о брони залов

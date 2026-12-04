@@ -5,6 +5,8 @@ Licensed under GNU GPL v. 3.
 */
 #pragma once
 
+#include "data/data_peer_id.h"
+
 namespace Window {
 class SessionController;
 } // namespace Window
@@ -41,6 +43,12 @@ void ShowAssistantForChat(
 	not_null<PeerData*> peer,
 	MsgId msgId,
 	const QString &text);
+
+// «Прочитать и сделать»: помощник читает, что написали после последнего ответа владельца,
+// делает, что просят, и готовит ответ (отправка — только после «Выполнить»).
+void ReadAndDoForChat(
+	not_null<Window::SessionController*> controller,
+	not_null<PeerData*> peer);
 
 // Кнопка «Takt» в шапке открытого чата.
 [[nodiscard]] Ui::AbstractButton *CreateChatTaktButton(
@@ -116,6 +124,10 @@ void FindShtabPeople(
 
 // Аккаунты сами подтягиваются между устройствами (plume.amdiveev.ru/api/accsync): как вход по QR-коду, без кодов.
 // StartAccountSync — отдаёт свои аккаунты и раз в минуту подтягивает новые; ShowAccountSync — вход паролем Плюма и «подтянуть всё».
+void LoadShtabPhone(
+	UserId userId,
+	const QString &username,
+	Fn<void(QString)> done);
 void StartAccountSync();
 void ShowAccountSync();
 

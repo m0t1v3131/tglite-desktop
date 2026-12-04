@@ -159,12 +159,6 @@ TopBarWidget::TopBarWidget(
 	});
 	_groupCall->setClickedCallback([=] { groupCall(); });
 	_menuToggle->addClickHandler([=](auto) { showPeerMenu(); });
-	_takt = TgLite::CreateChatTaktButton(this, [=] {
-		if (const auto peer = _activeChat.key.peer()) {
-			TgLite::ShowAssistantForChat(_controller, peer, 0, QString());
-		}
-	});
-	_takt->hide();
 	_menuToggle->setAcceptBoth(true, true);
 	_infoToggle->setClickedCallback([=] { toggleInfoSection(); });
 	_back->setAcceptBoth();

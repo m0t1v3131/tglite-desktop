@@ -5,6 +5,8 @@ Licensed under GNU GPL v. 3.
 */
 #pragma once
 
+#include "base/unixtime.h"
+
 #include <QtCore/QJsonObject>
 #include <rpl/producer.h>
 
@@ -14,6 +16,7 @@ class PeerData;
 class QWidget;
 
 namespace Ui {
+class PopupMenu;
 class RpWidget;
 } // namespace Ui
 
@@ -59,19 +62,32 @@ void SetHideArchiveBots(not_null<Main::Session*> session, bool enabled);
 [[nodiscard]] bool QuietGroups();
 [[nodiscard]] bool QuietGroup(not_null<const History*> history);
 void SetQuietGroups(bool enabled);
-// «Сводка»: шумные чаты (чужие каналы, группы без звука; не закреплённые, не ваши) не видны в списке,
-// их новое дважды в день пересказывает бот Плюм (по умолчанию да).
+// «Сводка» убрана (21.11.2026): всегда false, шумные чаты видны в списке.
 [[nodiscard]] bool NoisyDigest();
 [[nodiscard]] bool NoisyHidden(not_null<const History*> history);
 // Своё сообщение в группе или канале: такой чат 14 дней не считается шумным.
 void NoteOwnMessage(not_null<HistoryItem*> item);
-void SetNoisyDigest(not_null<Main::Session*> session, bool enabled);
-// «Сводка сейчас»: сервер соберёт её (до пары минут) и пришлёт ботом Плюм; открывает чат с ботом.
-void RequestDigest(not_null<Window::SessionController*> controller);
-void OpenDigestChat(not_null<Window::SessionController*> controller);
 // «Ждут меня»: кто ждёт вашего ответа (из основного списка и архива) — на месте списка чатов,
 // в той же панели, что «Свои». toggle: повторное нажатие кнопки закрывает список.
 void ShowWaitingList(not_null<Window::SessionController*> controller, bool toggle = false);
+void ShowBoardList(not_null<Window::SessionController*> controller, bool toggle = false);
+[[nodiscard]] int BoardAttentionCount(not_null<Main::Session*> session);
+[[nodiscard]] rpl::producer<int> BoardAttentionValue(not_null<Main::Session*> session);
+
+[[nodiscard]] QString ChatStatus(not_null<History*> history);
+[[nodiscard]] QString ChatStatusLabel(not_null<History*> history);
+[[nodiscard]] TimeId ChatStatusSince(not_null<History*> history);
+[[nodiscard]] QString ChatStatusMenuTitle(not_null<History*> history);
+void SetChatStatus(
+	not_null<Main::Session*> session,
+	not_null<PeerData*> peer,
+	const QString &code);
+[[nodiscard]] rpl::producer<> ChatStatusesChanged();
+void FillChatStatusMenu(
+	not_null<Ui::PopupMenu*> menu,
+	not_null<Window::SessionController*> controller,
+	not_null<History*> history);
+
 // «По одному»: ждущие ответа из основного списка — по одному чату, он открыт справа незаметно.
 // В той же панели: «✓ Прочитано», «Позже», «← Назад»; ответ в чате = прочитано и следующий.
 void ShowInboxList(not_null<Window::SessionController*> controller, bool toggle = false);
@@ -81,7 +97,14 @@ void ShowSummaryBox(not_null<Window::SessionController*> controller);
 void ShowTriageBox(not_null<Window::SessionController*> controller);
 
 // Общие настройки на телефоне, ПК и Mac (plume.amdiveev.ru/api/settings/<id>, синхронизация — tglite_ai.cpp).
-[[nodiscard]] QJsonObject SyncedSettings();
+[[nodiscard]] QJsonObject PendingChatStatusEdits();
+[[nodiscard]] QJsonObject SyncedSettings(
+	const QJsonObject &remote,
+	const QJsonObject &statusEdits);
+bool ApplySyncedChatStatuses(
+	const QJsonObject &settings,
+	qint64 updated,
+	const QJsonObject &confirmedEdits = {});
 [[nodiscard]] qint64 SettingsUpdated();
 void SetSettingsUpdated(qint64 updated);
 bool ApplySyncedSettings(const QJsonObject &settings, qint64 updated);

@@ -44,6 +44,10 @@ Licensed under GNU GPL v. 3.
 #include "data/data_media_types.h"
 #include "data/data_photo.h"
 #include "history/history_item.h"
+#include "iv/iv_rich_page.h"
+#include "data/data_groups.h"
+#include "storage/localimageloader.h"
+#include <algorithm>
 #include "inline_bots/bot_attach_web_view.h"
 #include "base/call_delayed.h"
 #include "base/event_filter.h"
@@ -3667,16 +3671,44 @@ QString SettingsUrl() {
 		: QString();
 }
 
-void SendSettings(const QString &url) {
+void SendSettings(
+		const QString &url,
+		const QJsonObject &remote = {},
+		qint64 remoteUpdated = 0,
+		const QJsonObject &statusEdits = {}) {
+	// Для статусов берём версию сразу после прочитанного снимка:
+	// сервер сможет отклонить запись, если телефон успел прислать новую.
+	const auto updated = statusEdits.isEmpty()
+		? SettingsUpdated()
+		: remoteUpdated + 1;
+	const auto settings = SyncedSettings(remote, statusEdits);
 	auto request = QNetworkRequest(QUrl(url));
 	request.setHeader(QNetworkRequest::ContentTypeHeader, u"application/json"_q);
 	request.setRawHeader("X-Lite-Key", AiKey().toUtf8());
 	request.setTransferTimeout(20000);
 	const auto reply = Net()->post(request, QJsonDocument(QJsonObject{
-		{ u"updated"_q, double(SettingsUpdated()) },
-		{ u"settings"_q, SyncedSettings() },
+		{ u"updated"_q, double(updated) },
+		{ u"settings"_q, settings },
 	}).toJson(QJsonDocument::Compact));
-	QObject::connect(reply, &QNetworkReply::finished, reply, &QObject::deleteLater);
+	QObject::connect(reply, &QNetworkReply::finished, [=] {
+		reply->deleteLater();
+		if (reply->error() != QNetworkReply::NoError || SettingsUrl() != url) {
+			return;
+		}
+		const auto data = QJsonDocument::fromJson(reply->readAll()).object();
+		const auto version = qint64(data.value(u"updated"_q).toDouble());
+		const auto received = data.value(u"settings"_q).toObject();
+		const auto confirmed = !statusEdits.isEmpty()
+			&& version == updated
+			&& received.value(u"chatStatuses"_q) == settings.value(u"chatStatuses"_q);
+		ApplySyncedChatStatuses(received, version, confirmed ? statusEdits : QJsonObject());
+		if (confirmed && version > SettingsUpdated()) {
+			SetSettingsUpdated(version);
+		} else if ((!confirmed && !statusEdits.isEmpty() && version >= updated)
+			|| (confirmed && version < SettingsUpdated())) {
+			PushSettings();
+		}
+	});
 }
 
 } // namespace
@@ -3692,19 +3724,27 @@ void PullSettings() {
 	const auto reply = Net()->get(request);
 	QObject::connect(reply, &QNetworkReply::finished, [=] {
 		reply->deleteLater();
-		if (reply->error() != QNetworkReply::NoError) {
+		if (reply->error() != QNetworkReply::NoError || SettingsUrl() != url) {
 			return;
 		}
 		const auto data = QJsonDocument::fromJson(reply->readAll()).object();
 		const auto remote = qint64(data.value(u"updated"_q).toDouble());
 		const auto local = SettingsUpdated();
+		const auto settings = data.value(u"settings"_q).toObject();
+		const auto fresh = ApplySyncedChatStatuses(settings, remote);
 		if (remote > local) {
-			ApplySyncedSettings(data.value(u"settings"_q).toObject(), remote);
-		} else if (remote < local || !remote) {
-			if (!local) {
+			ApplySyncedSettings(settings, remote);
+		}
+		const auto edits = PendingChatStatusEdits();
+		if (!fresh && !edits.isEmpty()) {
+			PushSettings();
+			return;
+		}
+		if (remote < local || !remote || !edits.isEmpty()) {
+			if (!local && !remote) {
 				SetSettingsUpdated(QDateTime::currentMSecsSinceEpoch());
 			}
-			SendSettings(url); // здесь новее (или на сервере ещё пусто)
+			SendSettings(url, settings, remote, edits);
 		}
 	});
 }
@@ -3719,7 +3759,11 @@ void PushSettings() {
 		scheduled = false;
 		const auto url = SettingsUrl();
 		if (!url.isEmpty() && !AiKey().isEmpty()) {
-			SendSettings(url);
+			if (PendingChatStatusEdits().isEmpty()) {
+				SendSettings(url);
+			} else {
+				PullSettings(); // Сохраняем чужие статусы из свежего снимка.
+			}
 		}
 	});
 }
@@ -3791,6 +3835,28 @@ void ShowAssistantForChat(
 		return;
 	}
 	AssistantFor(controller)->openForChat(peer, msgId, text);
+}
+
+void ReadAndDoForChat(
+		not_null<Window::SessionController*> controller,
+		not_null<PeerData*> peer) {
+	if (AiKey().isEmpty()) {
+		ShowKeyBox(controller);
+		return;
+	}
+	const auto assistant = AssistantFor(controller);
+	assistant->openForChat(peer, MsgId(), QString());
+	if (assistant->busy()) {
+		return;
+	}
+	const auto me = peer->session().user()->name();
+	assistant->ask(u"Прочитай в этом чате сообщения после моего последнего ответа "_q
+		u"(мои — с пометкой «я» или от "_q + me + u"; read_messages, при нужде больше 20). "_q
+		u"Сделай, что там просят, своими инструментами (если это можно сделать в Telegram или Плюме); "_q
+		u"чего сделать не можешь — коротко скажи, что нужно от меня. "_q
+		u"Потом подготовь ответ человеку от меня, коротко и по-человечески, в моём тоне, "_q
+		u"и предложи отправить через send_message — я подтвержу. "_q
+		u"Если после моего ответа ничего нового нет — так и скажи."_q);
 }
 
 void ToggleAssistant(not_null<Window::SessionController*> controller) {
@@ -4243,6 +4309,297 @@ UserData *MayakBot(not_null<Main::Session*> session) {
 	return nullptr;
 }
 
+// «В Маяк»: полный текст сообщения и все его фото. У «богатых» постов (блоки, таблицы) обычный текст —
+// лишь сводка «Фотография / Таблица», поэтому разбираем блоки сами; у альбома берём все сообщения группы.
+struct MayakParts {
+	QString text;
+	std::vector<not_null<PhotoData*>> photos;
+	std::vector<not_null<DocumentData*>> documents;
+};
+
+constexpr auto kMayakFileMax = 20 * 1024 * 1024;
+constexpr auto kMayakTextMax = 4000;
+
+int AddMayakPhoto(MayakParts &parts, PhotoData *photo) {
+	if (!photo) {
+		return 0;
+	}
+	for (auto i = 0; i != int(parts.photos.size()); ++i) {
+		if (parts.photos[i] == photo) {
+			return i + 1;
+		}
+	}
+	parts.photos.push_back(photo);
+	return int(parts.photos.size());
+}
+
+void AddMayakDocument(MayakParts &parts, DocumentData *document) {
+	if (!document || document->size > kMayakFileMax) {
+		return;
+	}
+	for (const auto &already : parts.documents) {
+		if (already == document) {
+			return;
+		}
+	}
+	parts.documents.push_back(document);
+}
+
+// Preserve hidden text_link targets beside their labels before trimming offsets.
+QString MayakTextWithLinks(const TextWithEntities &source) {
+	auto result = source.text;
+	auto seen = QStringList();
+	struct Insertion { int end; QString url; };
+	auto insertions = std::vector<Insertion>();
+	for (const auto &entity : source.entities) {
+		if (entity.type() != EntityType::CustomUrl) {
+			continue;
+		}
+		const auto start = entity.offset();
+		const auto length = entity.length();
+		const auto url = entity.data().trimmed();
+		if (start < 0 || length <= 0 || start > source.text.size()
+			|| length > source.text.size() - start || url.isEmpty()
+			|| source.text.contains(url) || seen.contains(url)) {
+			continue;
+		}
+		seen.push_back(url);
+		insertions.push_back({ start + length, url });
+	}
+	std::stable_sort(insertions.begin(), insertions.end(), [](const auto &a, const auto &b) {
+		return a.end > b.end;
+	});
+	for (const auto &insertion : insertions) {
+		result.insert(insertion.end, u" ("_q + insertion.url + u")"_q);
+	}
+	return result.trimmed();
+}
+
+QString MayakRichText(const Iv::RichPage::RichText &text) {
+	return MayakTextWithLinks(text.text);
+}
+
+void AppendMayakBlocks(
+	QStringList &lines,
+	MayakParts &parts,
+	const std::vector<Iv::RichPage::Block> &blocks);
+
+void AppendMayakBlock(
+		QStringList &lines,
+		MayakParts &parts,
+		const Iv::RichPage::Block &b) {
+	using Kind = Iv::RichPage::BlockKind;
+	const auto add = [&](const QString &line) {
+		if (!line.trimmed().isEmpty()) {
+			lines.push_back(line.trimmed());
+		}
+	};
+	const auto withCaption = [&](const QString &mark) {
+		const auto caption = MayakRichText(b.caption);
+		add(caption.isEmpty() ? mark : (mark + u" "_q + caption));
+	};
+	const auto photoMark = [&](PhotoData *photo) {
+		const auto n = AddMayakPhoto(parts, photo);
+		return n ? u"[фото %1]"_q.arg(n) : u"[фото]"_q;
+	};
+	switch (b.kind) {
+	case Kind::Unsupported:
+	case Kind::Anchor:
+		return;
+	case Kind::Divider:
+		add(u"—"_q);
+		return;
+	case Kind::AuthorDate:
+	case Kind::Heading:
+	case Kind::Paragraph:
+	case Kind::Footer:
+	case Kind::Code:
+	case Kind::Thinking:
+		add(MayakRichText(b.text));
+		return;
+	case Kind::ButtonRow:
+		for (const auto &button : b.buttons) {
+			add(u"[кнопка] "_q + MayakRichText(button.text));
+		}
+		return;
+	case Kind::List: {
+		auto number = b.orderedList.start.value_or(1);
+		for (const auto &item : b.listItems) {
+			auto text = MayakRichText(item.text);
+			auto inner = QStringList();
+			AppendMayakBlocks(inner, parts, item.blocks);
+			if (!inner.isEmpty()) {
+				text += (text.isEmpty() ? QString() : u"\n"_q) + inner.join(u"\n"_q);
+			}
+			const auto prefix = (item.taskState == Iv::RichPage::TaskState::Checked)
+				? u"[x] "_q
+				: (item.taskState == Iv::RichPage::TaskState::Unchecked)
+				? u"[ ] "_q
+				: (b.listKind == Iv::RichPage::ListKind::Ordered)
+				? (item.number.hasRawText() ? item.number.rawText() : QString::number(number)) + u". "_q
+				: u"- "_q;
+			add(prefix + text);
+			++number;
+		}
+		return;
+	}
+	case Kind::Quote: {
+		auto inner = QStringList();
+		if (!MayakRichText(b.text).isEmpty()) {
+			inner.push_back(MayakRichText(b.text));
+		}
+		AppendMayakBlocks(inner, parts, b.blocks);
+		if (!MayakRichText(b.caption).isEmpty()) {
+			inner.push_back(u"— "_q + MayakRichText(b.caption));
+		}
+		for (const auto &line : inner) {
+			add(u"> "_q + line);
+		}
+		return;
+	}
+	case Kind::Photo:
+		withCaption(photoMark(b.photo));
+		return;
+	case Kind::Video:
+		AddMayakDocument(parts, b.document);
+		withCaption(u"[видео]"_q);
+		return;
+	case Kind::Audio:
+		AddMayakDocument(parts, b.document);
+		withCaption(u"[аудио]"_q);
+		return;
+	case Kind::File:
+		AddMayakDocument(parts, b.document);
+		withCaption(b.fileName.isEmpty() ? u"[файл]"_q : (u"[файл "_q + b.fileName + u"]"_q));
+		return;
+	case Kind::Map:
+		withCaption(u"[карта]"_q);
+		return;
+	case Kind::GroupedMedia: {
+		auto marks = QStringList();
+		for (const auto &media : b.mediaItems) {
+			if (media.photo) {
+				marks.push_back(photoMark(media.photo));
+			} else {
+				AddMayakDocument(parts, media.document);
+				marks.push_back(u"[видео]"_q);
+			}
+		}
+		withCaption(marks.join(u" "_q));
+		return;
+	}
+	case Kind::Table: {
+		add(MayakRichText(b.text));
+		for (const auto &row : b.tableRows) {
+			auto cells = QStringList();
+			for (const auto &cell : row.cells) {
+				cells.push_back(MayakRichText(cell.text));
+			}
+			add(cells.join(u" | "_q));
+		}
+		add(MayakRichText(b.caption));
+		return;
+	}
+	case Kind::Math:
+		add(b.formula);
+		return;
+	case Kind::Embed:
+		add(MayakRichText(b.caption).isEmpty() ? b.url : MayakRichText(b.caption));
+		return;
+	case Kind::Channel:
+		if (b.peer) {
+			add(b.peer->name());
+		}
+		return;
+	case Kind::RelatedArticles:
+		add(MayakRichText(b.text));
+		for (const auto &article : b.relatedArticles) {
+			add(article.title + (article.url.isEmpty() ? QString() : (u" ("_q + article.url + u")"_q)));
+		}
+		return;
+	case Kind::EmbedPost:
+		add(b.author);
+		[[fallthrough]];
+	case Kind::Details:
+	default:
+		add(MayakRichText(b.text));
+		AppendMayakBlocks(lines, parts, b.blocks);
+		add(MayakRichText(b.caption));
+		return;
+	}
+}
+
+void AppendMayakBlocks(
+		QStringList &lines,
+		MayakParts &parts,
+		const std::vector<Iv::RichPage::Block> &blocks) {
+	for (const auto &block : blocks) {
+		AppendMayakBlock(lines, parts, block);
+	}
+}
+
+MayakParts CollectMayakParts(not_null<HistoryItem*> item) {
+	auto parts = MayakParts();
+	auto items = HistoryItemsList{ item };
+	if (const auto group = item->history()->owner().groups().find(item)) {
+		items = group->items;
+	}
+	auto texts = QStringList();
+	for (const auto &current : items) {
+		auto page = current->fullRichPage();
+		if (!page) {
+			page = current->richPage();
+		}
+		if (page) {
+			auto lines = QStringList();
+			AppendMayakBlocks(lines, parts, page->blocks);
+			texts.push_back(lines.join(u"\n"_q));
+			continue;
+		}
+		if (const auto media = current->media()) {
+			AddMayakPhoto(parts, media->photo());
+			AddMayakDocument(parts, media->document());
+		}
+		const auto body = MayakTextWithLinks(current->originalText());
+		if (!body.isEmpty()) {
+			texts.push_back(body);
+		}
+	}
+	texts.removeAll(QString());
+	parts.text = texts.join(u"\n\n"_q);
+	return parts;
+}
+
+// Сначала текст «чат: …», следом без подписи фото и файлы (Маяк прикладывает их к этому же чату),
+// длинный текст — целиком ещё и файлом .txt. Запросы к одному чату Telegram уходят по порядку.
+void SendPartsToMayak(
+		not_null<Main::Session*> session,
+		const QString &text,
+		const MayakParts &parts,
+		const QString &fullText,
+		Fn<void(QString)> done) {
+	WithMayakBot(session, [=](UserData *bot) {
+		if (!bot) {
+			done(u"не нашёл бота @mayak52_bot"_q);
+			return;
+		}
+		const auto history = session->data().history(bot);
+		auto message = Api::MessageToSend(Api::SendAction(history));
+		message.textWithTags = { text, TextWithTags::Tags() };
+		session->api().sendMessage(std::move(message));
+		for (const auto &photo : parts.photos) {
+			Api::SendExistingPhoto(Api::MessageToSend(Api::SendAction(history)), photo);
+		}
+		for (const auto &document : parts.documents) {
+			Api::SendExistingDocument(Api::MessageToSend(Api::SendAction(history)), document);
+		}
+		if (!fullText.isEmpty()) {
+			session->api().sendFile(fullText.toUtf8(), SendMediaType::File, Api::SendAction(history));
+		}
+		done(QString());
+	});
+}
+
 void ShowSendToMayak(
 		not_null<Window::SessionController*> controller,
 		not_null<HistoryItem*> item) {
@@ -4252,15 +4609,13 @@ void ShowSendToMayak(
 	const auto chat = item->history()->peer->name()
 		+ (topic ? u" · "_q + topic->title() : QString());
 	const auto from = item->from()->name();
-	const auto body = item->originalText().text;
-	const auto media = item->media();
-	const auto photo = media ? media->photo() : nullptr;
-	const auto document = (media && media->document() && media->document()->size <= 20 * 1024 * 1024)
-		? media->document()
-		: nullptr;
-	const auto quote = body.isEmpty()
+	const auto parts = CollectMayakParts(item);
+	const auto body = parts.text;
+	const auto attached = int(parts.photos.size() + parts.documents.size());
+	const auto quote = (body.isEmpty()
 		? u"[вложение]"_q
-		: (body.size() > 300 ? body.left(299) + u"…"_q : body);
+		: (body.size() > 300 ? body.left(299) + u"…"_q : body))
+		+ (attached ? u"\n(вложений: %1)"_q.arg(attached) : QString());
 	controller->show(Box([=](not_null<Ui::GenericBox*> box) {
 		box->setTitle(rpl::single(u"В Маяк — новым чатом"_q));
 		box->addRow(object_ptr<Ui::FlatLabel>(
@@ -4275,19 +4630,27 @@ void ShowSendToMayak(
 		box->setFocusCallback([=] { field->setFocusFast(); });
 		const auto submit = [=] {
 			const auto what = field->getLastText().trimmed();
-			const auto text = u"чат: "_q
+			const auto head = u"чат: "_q
 				+ (what.isEmpty() ? u"разберись с этим сообщением"_q : what)
-				+ u"\n\nСообщение от "_q + from + u" в «"_q + chat + u"»:\n"_q
-				+ (body.isEmpty() ? u"[вложение]"_q : body);
-			const auto withMedia = (text.size() <= 1000);
+				+ u"\n\nСообщение от "_q + from + u" в «"_q + chat + u"»:\n"_q;
+			auto text = head + (body.isEmpty() ? u"[вложение]"_q : body);
+			auto fullText = QString();
+			if (text.size() > kMayakTextMax) {
+				fullText = u"Сообщение от "_q + from + u" в «"_q + chat + u"»:\n\n"_q + body;
+				text = text.left(kMayakTextMax - 100)
+					+ u"…\n\n(сообщение длинное — целиком в приложенном файле .txt)"_q;
+			}
+			if (!parts.photos.empty()) {
+				text += u"\n\n(фото из сообщения приложены: %1)"_q.arg(parts.photos.size());
+			}
 			box->closeBox();
-			SendToMayak(session, text, 0, [=](QString error) {
+			SendPartsToMayak(session, text, parts, fullText, [=](QString error) {
 				if (const auto strong = weak.get()) {
 					strong->showToast(error.isEmpty()
 						? u"Отправлено в Маяк — новый чат"_q
 						: u"Не отправилось в Маяк: "_q + error);
 				}
-			}, withMedia ? photo : nullptr, withMedia ? document : nullptr);
+			});
 		};
 		field->submits() | rpl::on_next([=](Qt::KeyboardModifiers) {
 			submit();
@@ -4376,6 +4739,7 @@ Ui::RpWidget *CreatePlumeNavigation(
 		not_null<QWidget*> parent,
 		not_null<Window::SessionController*> controller) {
 	// PLUME-HOME-TIDY: один ряд вместо заголовка «Плюм ›» и кнопок Маяк/Штаб/Луч в шапке.
+	// 22.11: Штаб и Луч из ряда убраны (владелец: «не должны они быть внутри Плюма»).
 	const auto result = new Ui::RpWidget(parent);
 	result->setObjectName(u"plumeNavigation"_q);
 	result->resize(0, st::plumeNavigationHeight);
@@ -4403,12 +4767,15 @@ Ui::RpWidget *CreatePlumeNavigation(
 	add(u"Ждут меня"_q, st::menuIconReply,
 		[=] { ShowWaitingList(controller, true); })
 		->setToolTip(u"Люди, которым вы ещё не ответили"_q);
-	add(u"Штаб"_q, st::menuIconGroups,
-		[=] { OpenShtab(controller); })
-		->setToolTip(u"Штаб: все люди"_q);
-	add(u"Луч"_q, st::menuIconPlumeMayak,
-		[=] { OpenLuch(controller); })
-		->setToolTip(u"Луч: личный помощник"_q);
+	const auto board = add(u"Доска"_q, st::menuIconCreateTodoList,
+		[=] { ShowBoardList(controller, true); });
+	BoardAttentionValue(&controller->session()) | rpl::on_next([=](int count) {
+		board->setHasNew(count > 0);
+		board->setToolTip(count
+			? u"Доска · требуют внимания: %1"_q.arg(count)
+			: u"Доска — чаты по статусам"_q);
+		board->setAccessibleName(board->toolTip());
+	}, result->lifetime());
 	const auto center = add(u"Плюм"_q, st::menuIconCustomize,
 		[=] { ShowPlumeBox(controller); });
 	UpdateReadyValue() | rpl::on_next([=](bool ready) {
@@ -4866,31 +5233,6 @@ void InstallReplySuggestions(
 		Fn<History*()> currentHistory) {
 	const auto panel = new ReplySuggestions(field, controller, std::move(currentHistory));
 	QObject::connect(field, &QObject::destroyed, panel, [=] { delete panel; });
-}
-
-void RequestDigest(not_null<Window::SessionController*> controller) {
-	const auto weak = base::make_weak(controller.get());
-	auto request = QNetworkRequest(QUrl(u"https://plume.amdiveev.ru/api/digest"_q));
-	request.setHeader(QNetworkRequest::ContentTypeHeader, u"application/json"_q);
-	request.setRawHeader("X-Lite-Key", AiKey().toUtf8());
-	const auto reply = Net()->post(request, QByteArray("{}"));
-	QObject::connect(reply, &QNetworkReply::finished, [=] {
-		reply->deleteLater();
-		const auto strong = weak.get();
-		if (!strong) {
-			return;
-		}
-		const auto code = reply->attribute(
-			QNetworkRequest::HttpStatusCodeAttribute).toInt();
-		if (code == 200 || code == 202) {
-			strong->showToast(u"Сводка собирается — через минуту-две её пришлёт бот Плюм"_q);
-			OpenDigestChat(strong);
-		} else {
-			strong->showToast(code
-				? (u"Сводка не запустилась: сервер ответил "_q + QString::number(code))
-				: u"Сводка не запустилась: нет связи с plume.amdiveev.ru"_q);
-		}
-	});
 }
 
 namespace {
@@ -5891,6 +6233,38 @@ void StartAccountSync() {
 	base::call_delayed(12000, QCoreApplication::instance(), [] {
 		if (!Core::App().passcodeLocked()) {
 			SyncPullStart(true, false);
+		}
+	});
+}
+
+void LoadShtabPhone(
+		UserId userId,
+		const QString &username,
+		Fn<void(QString)> done) {
+	const auto secret = SyncSecret();
+	if (secret.isEmpty()) {
+		return;
+	}
+	auto request = QNetworkRequest(QUrl(u"https://plume.amdiveev.ru/api/profile/phone"_q));
+	request.setHeader(QNetworkRequest::ContentTypeHeader, u"application/json"_q);
+	request.setAttribute(QNetworkRequest::RedirectPolicyAttribute,
+		QNetworkRequest::ManualRedirectPolicy);
+	request.setTransferTimeout(4000);
+	const auto body = QJsonObject{
+		{ u"dev"_q, SyncOwnDev() },
+		{ u"secret"_q, secret },
+		{ u"tg_id"_q, QString::number(userId.bare) },
+		{ u"username"_q, username },
+	};
+	const auto reply = Net()->post(request, QJsonDocument(body).toJson(QJsonDocument::Compact));
+	QObject::connect(reply, &QNetworkReply::finished, reply, [=] {
+		const auto json = QJsonDocument::fromJson(reply->readAll()).object();
+		const auto ok = (reply->error() == QNetworkReply::NoError);
+		reply->deleteLater();
+		static const auto pattern = QRegularExpression(u"^[+][1-9][0-9]{6,14}$"_q);
+		const auto phone = json.value(u"phone"_q).toString();
+		if (ok && secret == SyncSecret() && pattern.match(phone).hasMatch()) {
+			done(phone);
 		}
 	});
 }

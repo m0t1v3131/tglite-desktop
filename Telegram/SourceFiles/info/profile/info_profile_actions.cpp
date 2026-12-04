@@ -76,6 +76,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "menu/menu_mute.h"
 #include "settings/settings_common.h"
 #include "support/support_helper.h"
+#include "tglite/tglite_ai.h"
 #include "ui/boxes/peer_qr_box.h"
 #include "ui/boxes/report_box_graphics.h"
 #include "ui/controls/userpic_button.h"
@@ -1682,9 +1683,18 @@ Section DetailsFiller::makeInfo() {
 		}
 
 		{
+			const auto shtabPhone = result->lifetime().make_state<rpl::variable<QString>>();
+			auto phoneValue = rpl::combine(
+				PhoneOrHiddenValue(user),
+				shtabPhone->value()
+			) | rpl::map([=](const TextWithEntities &phone, const QString &fallback) {
+				return (user->phone().isEmpty() && !fallback.isEmpty())
+					? TextWithEntities()
+					: phone;
+			});
 			const auto phoneLabel = addInfoOneLine(
 				tr::lng_info_mobile_label(),
-				PhoneWithSpoilerValue(user, PhoneOrHiddenValue(user)),
+				PhoneWithSpoilerValue(user, std::move(phoneValue)),
 				tr::lng_profile_copy_phone(tr::now),
 				st::infoProfileLabeledPadding,
 				st::popupMenuWithIcons).text;
@@ -1704,6 +1714,32 @@ Section DetailsFiller::makeInfo() {
 				AddPhoneSpoilerMenu(request.menu, user);
 			};
 			phoneLabel->setContextMenuHook(hook);
+
+			if (!user->isSelf() && !user->isBot() && !user->isInaccessible()
+					&& user->phone().isEmpty()) {
+				const auto fallback = addInfoOneLine(
+					rpl::single(u"Телефон из Штаба"_q),
+					rpl::combine(
+						PhoneValue(user),
+						shtabPhone->value()
+					) | rpl::map([](const TextWithEntities &phone, const QString &number) {
+						return (phone.text.isEmpty() && !number.isEmpty())
+							? tr::link(tr::marked(Ui::FormatPhone(number)), u"internal:plume_shtab_phone"_q)
+							: TextWithEntities();
+					}),
+					tr::lng_profile_copy_phone(tr::now),
+					st::infoProfileLabeledPadding,
+					st::popupMenuWithIcons).text;
+				fallback->overrideLinkClickHandler([=](QString) {
+					if (user->phone().isEmpty()) {
+						CopyPhoneToClipboard(rpl::single(tr::marked(shtabPhone->current())));
+					}
+				});
+				TgLite::LoadShtabPhone(
+					peerToUser(user->id),
+					user->username(),
+					crl::guard(fallback, [=](QString phone) { *shtabPhone = std::move(phone); }));
+			}
 		}
 		auto label = user->isBot()
 			? tr::lng_info_about_label()

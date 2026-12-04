@@ -622,6 +622,28 @@ void PaintRow(
 				+ st::dialogsChatTypeSkip);
 		}
 	}
+	const auto status = (history && !promoted && !context.search && !fakeRow)
+		? TgLite::ChatStatusLabel(history)
+		: QString();
+	if (!status.isEmpty()) {
+		const auto font = (status == u"Ответили"_q)
+			? st::semiboldFont
+			: st::dialogsDateFont;
+		const auto available = std::max(
+			0,
+			(rectForName.width() - st::dialogsDateSkip) / 2);
+		const auto text = font->elided(status, available);
+		if (!text.isEmpty()) {
+			const auto width = font->width(text);
+			rectForName.setWidth(rectForName.width() - width - st::dialogsDateSkip);
+			p.setFont(font);
+			p.setPen(context.active ? st::dialogsNameFgActive : st::windowActiveTextFg);
+			p.drawText(
+				rectForName.right() + 1 + st::dialogsDateSkip,
+				rectForName.top() + st::semiboldFont->height - st::normalFont->descent,
+				text);
+		}
+	}
 	auto texttop = context.st->textTop;
 	if (const auto folder = entry->asFolder()) {
 		const auto availableWidth = PaintWideCounter(
@@ -682,7 +704,7 @@ void PaintRow(
 	} else if (draft
 		|| (supportMode
 			&& entry->session().supportHelper().isOccupiedBySomeone(history))) {
-		if (!promoted) {
+		if (!promoted && status.isEmpty()) {
 			PaintDialogDate(p, entry, fakeRow, date, rectForName, context);
 		}
 
@@ -822,7 +844,7 @@ void PaintRow(
 			}
 		}
 	} else if (!item->isEmpty()) {
-		if ((thread || sublist) && !promoted) {
+		if ((thread || sublist) && !promoted && status.isEmpty()) {
 			PaintDialogDate(p, entry, fakeRow, date, rectForName, context);
 		}
 

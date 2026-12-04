@@ -3994,6 +3994,15 @@ void InnerWidget::contextMenuEvent(QContextMenuEvent *e) {
 		} else if (_state == WidgetState::Filtered) {
 			if (base::in_range(_filteredSelected, 0, _filterResults.size())) {
 				return { _filterResults[_filteredSelected].key(), FullMsgId() };
+			} else if (base::in_range(_peerSearchSelected, 0, _peerSearchResults.size())) {
+				// Плюм: меню и у каналов, групп и людей из общего поиска
+				const auto &result = _peerSearchResults[_peerSearchSelected];
+				if (!result->sponsored) {
+					return {
+						session().data().history(result->peer),
+						FullMsgId()
+					};
+				}
 			} else if (base::in_range(_previewSelected, 0, _previewResults.size())) {
 				return {
 					_previewResults[_previewSelected]->item()->history(),
@@ -4019,12 +4028,13 @@ void InnerWidget::contextMenuEvent(QContextMenuEvent *e) {
 
 	_menu = base::make_unique_q<Ui::PopupMenu>(
 		this,
-		row.fullId ? st::defaultPopupMenu : st::popupMenuExpandedSeparator);
-	if (row.fullId) {
-		if (session().supportMode()) {
-			fillSupportSearchMenu(_menu.get());
-		}
-	} else {
+		(row.fullId && session().supportMode())
+			? st::defaultPopupMenu
+			: st::popupMenuExpandedSeparator);
+	if (row.fullId && session().supportMode()) {
+		fillSupportSearchMenu(_menu.get());
+	} else if (!row.fullId || !_searchState.inChat) {
+		// Плюм: у найденных сообщений — меню их чата
 		const auto addAction = Ui::Menu::CreateAddActionCallback(_menu);
 		Window::FillDialogsEntryMenu(
 			_controller,
