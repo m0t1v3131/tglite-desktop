@@ -78,6 +78,10 @@ Licensed under GNU GPL v. 3.
 #include "ui/layers/generic_box.h"
 #include "ui/widgets/fields/input_field.h"
 #include "ui/widgets/labels.h"
+#include "ui/widgets/buttons.h"
+#include "ui/widgets/checkbox.h"
+#include "ui/widgets/popup_menu.h"
+#include "styles/style_settings.h"
 #include "window/window_session_controller.h"
 #include "styles/style_boxes.h"
 #include "styles/style_dialogs.h"
@@ -4600,6 +4604,140 @@ void SendPartsToMayak(
 	});
 }
 
+namespace {
+
+QString MayakTaskPrefix(
+		const QString &model,
+		const QString &effort,
+		const QString &project,
+		bool calm) {
+	auto options = QJsonObject();
+	if (!model.isEmpty()) {
+		options.insert(u"model"_q, model);
+	}
+	if (!effort.isEmpty()) {
+		options.insert(u"effort"_q, effort);
+	}
+	if (!project.isEmpty()) {
+		options.insert(u"projectId"_q, project);
+	}
+	if (calm) {
+		options.insert(u"calm"_q, true);
+	}
+	if (options.isEmpty()) {
+		return u"чат: "_q;
+	}
+	return u"чат: [plume] "_q
+		+ QString::fromUtf8(QJsonDocument(options).toJson(QJsonDocument::Compact))
+		+ u"\n"_q;
+}
+
+QString MayakInitData(const QUrl &url) {
+	if (url.scheme() != u"https"_q
+		|| url.host() != u"mayak.amdiveev.ru"_q
+		|| url.port(443) != 443) {
+		return {};
+	}
+	return QUrlQuery(url.fragment(QUrl::FullyEncoded)).queryItemValue(
+		u"tgWebAppData"_q,
+		QUrl::FullyDecoded);
+}
+
+void LoadMayakOptions(
+		not_null<Main::Session*> session,
+		Fn<void(QJsonObject)> done) {
+	WithMayakBot(session, [=](UserData *bot) {
+		if (!bot) {
+			done({});
+			return;
+		}
+		using Flag = MTPmessages_RequestSimpleWebView::Flag;
+		session->api().request(MTPmessages_RequestSimpleWebView(
+			MTP_flags(Flag::f_url),
+			bot->inputUser(),
+			MTP_string(u"https://mayak.amdiveev.ru"_q),
+			MTPstring(),
+			MTPDataJSON(),
+			MTP_string("tdesktop")
+		)).done([=](const MTPWebViewResult &result) {
+			const auto signedData = MayakInitData(QUrl(qs(result.data().vurl())));
+			if (signedData.isEmpty()) {
+				done({});
+				return;
+			}
+			auto request = QNetworkRequest(QUrl(
+				u"https://mayak.amdiveev.ru/api/plume/chat-options"_q));
+			request.setHeader(QNetworkRequest::ContentTypeHeader, u"application/json"_q);
+			request.setAttribute(QNetworkRequest::RedirectPolicyAttribute,
+				QNetworkRequest::ManualRedirectPolicy);
+			const auto reply = Net()->post(request, QJsonDocument(QJsonObject{
+				{ u"initData"_q, signedData },
+			}).toJson(QJsonDocument::Compact));
+			QTimer::singleShot(8000, reply, [=] {
+				if (reply->isRunning()) {
+					reply->abort();
+				}
+			});
+			QObject::connect(reply, &QNetworkReply::finished, reply, [=] {
+				const auto ok = (reply->error() == QNetworkReply::NoError)
+					&& (reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt() == 200);
+				const auto catalog = (ok && reply->bytesAvailable() <= 256 * 1024)
+					? QJsonDocument::fromJson(reply->readAll()).object()
+					: QJsonObject();
+				reply->deleteLater();
+				done(catalog);
+			});
+		}).fail([=] {
+			done({});
+		}).send();
+	});
+}
+
+QJsonObject MayakChoice(const QJsonArray &choices, const QString &id) {
+	for (const auto &value : choices) {
+		const auto item = value.toObject();
+		if (item.value(u"id"_q).toString() == id) {
+			return item;
+		}
+	}
+	return {};
+}
+
+struct MayakOptions {
+	QJsonArray models;
+	QJsonArray projects;
+	QString model;
+	QString effort;
+	QString project;
+	rpl::variable<QString> loadLabel = u"Параметры чата"_q;
+	rpl::variable<QString> modelLabel;
+	rpl::variable<QString> effortLabel;
+	rpl::variable<QString> projectLabel;
+	base::unique_qptr<Ui::PopupMenu> menu;
+};
+
+void ChooseMayakOption(
+		MayakOptions *state,
+		not_null<Ui::SettingsButton*> button,
+		const QJsonArray &choices,
+		const QString &defaultTitle,
+		Fn<void(QString)> select) {
+	state->menu = base::make_unique_q<Ui::PopupMenu>(button);
+	const auto menu = state->menu.get();
+	menu->addAction(defaultTitle, [=] { select({}); });
+	for (const auto &value : choices) {
+		const auto item = value.toObject();
+		const auto id = item.value(u"id"_q).toString();
+		const auto title = item.value(u"title"_q).toString();
+		if (!id.isEmpty() && !title.isEmpty()) {
+			menu->addAction(title, [=] { select(id); });
+		}
+	}
+	menu->popup(button->mapToGlobal(QPoint(0, button->height())));
+}
+
+} // namespace
+
 void ShowSendToMayak(
 		not_null<Window::SessionController*> controller,
 		not_null<HistoryItem*> item) {
@@ -4628,9 +4766,82 @@ void ShowSendToMayak(
 			rpl::single(u"Что сделать? (можно пусто)"_q),
 			QString()));
 		box->setFocusCallback([=] { field->setFocusFast(); });
+		const auto options = box->lifetime().make_state<MayakOptions>();
+		const auto addOption = [=](rpl::producer<QString> label) {
+			return box->addRow(object_ptr<Ui::SettingsButton>(
+				box, std::move(label), st::settingsButtonNoIcon));
+		};
+		const auto load = addOption(options->loadLabel.value());
+		const auto model = addOption(options->modelLabel.value());
+		const auto effort = addOption(options->effortLabel.value());
+		const auto project = addOption(options->projectLabel.value());
+		const auto calm = box->addRow(object_ptr<Ui::Checkbox>(
+			box, u"Спокойный режим"_q, false));
+		model->hide();
+		effort->hide();
+		project->hide();
+		calm->hide();
+		const auto selectedModel = [=] {
+			return MayakChoice(options->models, options->model);
+		};
+		const auto update = [=] {
+			const auto selected = selectedModel();
+			const auto efforts = selected.value(u"efforts"_q).toArray();
+			options->modelLabel = u"Модель · "_q + selected.value(u"title"_q).toString(u"Авто"_q);
+			options->effortLabel = u"Усилие · "_q + MayakChoice(efforts, options->effort)
+				.value(u"title"_q).toString(u"По умолчанию"_q);
+			options->projectLabel = u"Проект · "_q + MayakChoice(options->projects, options->project)
+				.value(u"title"_q).toString(u"Авто"_q);
+			effort->setVisible(!efforts.isEmpty());
+		};
+		load->setClickedCallback([=] {
+			if (!load->isEnabled()) {
+				return;
+			}
+			load->setDisabled(true);
+			options->loadLabel = u"Загружаю параметры…"_q;
+			LoadMayakOptions(session, crl::guard(box, [=](QJsonObject catalog) {
+				if (!catalog.value(u"models"_q).isArray()
+					|| !catalog.value(u"projects"_q).isArray()) {
+					options->loadLabel = u"Параметры недоступны · Повторить"_q;
+					load->setDisabled(false);
+					return;
+				}
+				options->models = catalog.value(u"models"_q).toArray();
+				options->projects = catalog.value(u"projects"_q).toArray();
+				load->hide();
+				model->show();
+				project->show();
+				calm->show();
+				update();
+			}));
+		});
+		model->setClickedCallback([=] {
+			ChooseMayakOption(options, model, options->models, u"Авто"_q, [=](QString id) {
+				if (options->model != id) {
+					options->model = std::move(id);
+					options->effort.clear();
+					update();
+				}
+			});
+		});
+		effort->setClickedCallback([=] {
+			const auto choices = selectedModel().value(u"efforts"_q).toArray();
+			ChooseMayakOption(options, effort, choices, u"По умолчанию"_q, [=](QString id) {
+				options->effort = std::move(id);
+				update();
+			});
+		});
+		project->setClickedCallback([=] {
+			ChooseMayakOption(options, project, options->projects, u"Авто"_q, [=](QString id) {
+				options->project = std::move(id);
+				update();
+			});
+		});
 		const auto submit = [=] {
 			const auto what = field->getLastText().trimmed();
-			const auto head = u"чат: "_q
+			const auto head = MayakTaskPrefix(
+				options->model, options->effort, options->project, calm->checked())
 				+ (what.isEmpty() ? u"разберись с этим сообщением"_q : what)
 				+ u"\n\nСообщение от "_q + from + u" в «"_q + chat + u"»:\n"_q;
 			auto text = head + (body.isEmpty() ? u"[вложение]"_q : body);
